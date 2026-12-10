@@ -40,7 +40,11 @@ instead of mere instructions:
           anywhere in the segment, so a wrapper (/bin/bash, nice, env -u, timeout -k, sudo -u, stdbuf,
           flock, xargs, `if ...; then`) cannot hide it. Residuals: a script path held in a variable,
           eval, a copy under another name, and any other form where the text shows neither name.
-          The /purge asks (sentinel, purge_delete.sh / purge_scrub.py --apply) are evaluated
+          A segment holding a command or process substitution (`$(`, backtick, `<(`, `>(`)
+          is never exempt, whatever the verb: the shell runs the inner command first
+          (`capture_backup.sh purge $(terraform destroy -auto-approve)`), so the segment falls
+          through to the normal tiers. Quoted literal relpaths (`purge 'a/x.jsonl.gpg'`) stay
+          exempt. The /purge asks (sentinel, purge_delete.sh / purge_scrub.py --apply) are evaluated
           on every segment BEFORE the exemption, so an exemption claim cannot swallow them.
 
 Validation-only commands (terraform plan/validate/fmt, kubectl get/describe or --dry-run,
@@ -140,6 +144,8 @@ EXEMPT_PATTERNS = [
 # --work-tree override -C) or names an explicit remote URL — the mirror only ever pushes to the
 # `origin` its own plumbing configured, never to a URL spelled out on the command line.
 EXEMPT_DISQUALIFIERS = re.compile(r"--git-dir|--work-tree|--exec-path|://|\S+@\S+:")
+# A command or process substitution in the segment also voids the claim (BACKUP_SUBSTITUTION_RE,
+# checked in is_exempt): the shell runs the inner command first, whatever verb the script then gets.
 
 # Segment separator: patterns must not read a verb from the NEXT chained command as belonging to
 # this tool ("terraform plan && kubectl apply" is not "terraform ... apply").
@@ -323,7 +329,9 @@ ASK_IMPACT_PATTERNS = [
      "aws s3 rm/rb/mv changes real storage"),
     # /purge tooling (also evaluated ahead of EXEMPT — see PURGE_ASK_PATTERNS).
     *PURGE_ASK_PATTERNS,
-    (r"(^|[;&|]\s*|\s)rm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b)", False,
+    # `(` and backtick: rm opening a substitution or subshell (`$(rm -rf x)`, `<(rm …)`, `(rm …)`,
+    # `` `rm …` ``) is still a command word.
+    (r"(^|[;&|(`]\s*|\s)rm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b)", False,
      "recursive/forced rm is irreversible"),
     (r"\bgit\b" + SEG + r"\bmerge\b", False,
      "git merge rewrites branch state"),
@@ -752,6 +760,19 @@ def _backup_script_ask(seg):
     return None
 
 
+def is_exempt(seg):
+    """True when this segment is dirty-zone capture plumbing the EXEMPT tier clears.
+
+    A command or process substitution (`$(`, backtick, `<(`, `>(`) anywhere in the segment voids the
+    claim: the shell runs the inner command before the script ever starts, so `capture_backup.sh
+    purge $(terraform destroy -auto-approve)` is the destroy, not plumbing. The segment then falls
+    through to the normal tiers, which judge the inner command as they would anywhere else. Quoted
+    relpaths are unaffected: strip_quoted() has blanked them before this runs."""
+    return (any(p.search(seg) for p in EXEMPT_PATTERNS)
+            and not EXEMPT_DISQUALIFIERS.search(seg)
+            and not BACKUP_SUBSTITUTION_RE.search(seg))
+
+
 def _mirror_push_is_plain(args):
     """`push`, `-q`/`--quiet`, then at most `origin` and plain branch names: no force, delete, mirror,
     `+ref`, `src:dst` or other destination."""
@@ -1020,9 +1041,7 @@ def _evaluate(command, adapter, payload, raw_command, project_dir):
         return True
     # Per-segment evaluation (ADR-006 amendment): EXEMPT clears only its own segment, and the
     # dry-run exemption only the segment that matched — neither speaks for a chained command.
-    segs = [seg for seg in all_segs
-            if not (any(p.search(seg) for p in EXEMPT_PATTERNS)
-                    and not EXEMPT_DISQUALIFIERS.search(seg))]
+    segs = [seg for seg in all_segs if not is_exempt(seg)]
     if not segs:
         return False  # dirty-zone capture plumbing only — never blocked (data-loss prevention)
     for seg in segs:
