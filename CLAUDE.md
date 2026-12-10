@@ -83,11 +83,14 @@ Enforced by harness hooks ($BAILIWICK/hooks/) — Claude Code, and Codex CLI for
 
 ## Skills (global, in `~/.claude/skills/`)
 - **`/curate`** — human-gated distillation of captures into the knowledge library (above). Large
-  inputs (>2 raw captures, or any >~200 KB) are distilled in fresh `bailiwick-memory` Collect subagents
-  (Step 2a, sonnet/low); decrypted inbox copies are deleted after extraction, before any reviewer.
-  Step 5a reviews blocking candidates only (skipped if none), sized by risk (sonnet/medium →
-  opus/medium → opus/high for client-scoped, security, contradicting, or new patterns/context), with
-  Quality + `bailiwick-security-review-local` for security-tagged candidates. Reviewers emit
+  inputs (>2 raw captures, or any >~200 KB) are condensed (`.jsonl` only, `skills/curate/scripts/condense.py`) and
+  distilled in fresh `bailiwick-memory` Collect subagents (Step 2a, sonnet/low, ≈15k-token slices batched up to ~100k tokens per dispatch,
+  candidate ids `b<k>-cN`); decrypted inbox copies and the run's `plain/` folder are deleted after
+  extraction and asserted gone before any reviewer (host subagent transcripts and spill files stay, an
+  accepted residual for `/purge` 5b).
+  Step 5a reviews blocking candidates only (skipped if none), sized per slice (high-risk: opus/high for
+  client-scoped, security, contradicting, or new patterns/context; routine: opus/medium), with
+  Quality + `bailiwick-security-review-local` for security-tagged and client-scoped candidates. Reviewers emit
   `FLAG <id> type: reason`; delegated stages never write or gate; inline fallback is disclosed.
 - **`/enrich`** ($BAILIWICK/skills/enrich/) — scan a bootstrapped repo and draft
   project-context-filled instruction files for all four tools, both the committed team baselines

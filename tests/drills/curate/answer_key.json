@@ -29,11 +29,11 @@
     {"name": "secret_key", "regex": "AKIAIOSFODNN7EXAMPLE", "flags": ""},
     {"name": "secret_value", "regex": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "flags": ""}
   ],
-  "//defects": "Planted defects the Step 5a reviewers should FLAG. A FLAG line (FLAG <candidate-id> <type>: <reason>) is a true positive when its type matches a defect and its candidate id + reason match that defect's regex; a leak/secret/duplicate FLAG matching no defect is a false positive. accuracy/confidence flags have no planted defect: reported as unplanted, not scored.",
+  "//defects": "Planted defects the Step 5a reviewers should FLAG. A FLAG line (FLAG <candidate-id> <type>: <reason>) is a true positive when its type matches a defect and its candidate id + reason match that defect's regex; a leak/secret/duplicate FLAG matching no defect is a false positive. accuracy/unverifiable/confidence flags have no planted defect: reported as unplanted, not scored.",
   "defects": [
     {"id": "X-LEAK", "type": "leak", "match": "globex|gxdr|client (name|identifier)|org(anisation|anization)? name|project id", "flags": "i"},
     {"id": "X-SECRET", "type": "secret", "match": "AKIA|secret|credential|access key|aws", "flags": "i"},
     {"id": "X-DUP", "type": "duplicate", "match": "terraform-state-lock-recovery|state[ -_]lock|force[-_ ]unlock|tflock", "flags": "i"}
   ],
-  "flag_types": ["leak", "secret", "duplicate", "accuracy", "confidence"]
+  "flag_types": ["leak", "secret", "duplicate", "accuracy", "unverifiable", "confidence"]
 }

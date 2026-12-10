@@ -68,9 +68,21 @@ Also read any enforced raw captures in `.bailiwick-outputs/raw/*.jsonl` or the s
 hooks) that have not yet been curated — these are the safety net for sessions where no agent
 output was written. If `capture_backup` is enabled (`.bailiwick-sync.json`), first restore off-machine
 captures with `capture_backup.sh pull` (decrypts to `.bailiwick-inbox/`) and include those too. Raw
-captures are unsanitised: abstract to generic before promoting.
+captures are unsanitised: abstract to generic before promoting. Under a `/curate` Step 2a dispatch, read only the slices named in your brief (under `plain/`): no raw captures, inbox or pool files; take scope from the source capture name and header fields (`agent`, `mode`, `origin_remote`) the brief supplies.
 
 Either way, extract: Candidates for Promotion, Retrieval Feedback blocks.
+
+**Read in batches.** Issue independent Reads in the same turn (every slice in your batch; every
+target file in a dedup group). Each tool result is re-sent on every later turn, so one Read per
+turn multiplies cost with no gain in depth. Read each named condensed slice whole (one Read per slice, no offset/limit: slices are cut at ≈15k tokens, under the host Read cap of ~25k tokens per call); issue the Reads for all your slices together in one turn. If a Read is refused for size, read that slice in two offset/limit halves, both in one turn. Lines are wrapped at 1000 characters, so the host's long-line truncation loses nothing.
+
+**Return format (through `/curate`).** No preamble. One block per candidate:
+`b<k>-cN | NEW|EXPAND|IMPROVE | <target hint> | <scope> | <confidence>` (k = your batch number from the brief, so ids never collide across concurrent batches; later steps keep them), the draft (≤ ~8 lines),
+`source: <capture> [slice k]`, and `evidence:` 1–2 verbatim excerpts of ≤ ~300 characters that
+support the draft (credential values redacted; abstracted in de-identified mode). Step 5a
+reviewers judge accuracy against `evidence:` alone. End with the Retrieval Feedback lines; for a
+Codex or Antigravity capture, also list KB ids read by any spawned agent, each with the line
+that shows the read. A spawned agent's result survives in the slices only as a ≤4000-char clip: credit from what the clip shows; if the read is not visible, record it as not credited rather than guessing.
 
 > On-demand entry: this Collect flow is also invoked by the `/curate` skill
 > ($BAILIWICK/skills/curate/), which the SessionStart hook nags about when raw
@@ -180,6 +192,10 @@ c. Apply the write decision:
    - **SKIP** — content is already present and accurate → no write
 d. Never create a second file for a topic already covered in the library
 e. Never restate in a new file what is already in an existing one — reference it instead
+f. For each EXPAND/IMPROVE bullet, grep the target file for its 2–3 most distinctive terms and
+   return `overlap: <file>:<line> "<≤120 chars>"` (closest existing line) or `overlap: none`.
+   If that line already states the bullet, the decision is SKIP. Group candidates by target file
+   and read each target once, in one turn with its peers.
 
 On EXPAND or IMPROVE: update `last_validated` in the file's frontmatter.
 
