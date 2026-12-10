@@ -37,8 +37,20 @@ prompt. This is a thin Codex wrapper; the canonical procedure remains in Bailiwi
      the named stage; pass the sizing it can express (Codex cannot pick the model, so record the
      model tier as inherit and pass effort where the adapter accepts it). Otherwise run them inline
      and disclose "inline fallback" (never call an inline self-review independent). Honour the
-     canonical inbox rule: delete the decrypted `.bailiwick-inbox/` copies after extraction and
-     before any 5a dispatch, and use `bailiwick-security-review-local` for the 5a security pass.
+     canonical inbox rule: delete the decrypted `.bailiwick-inbox/` copies and the run's `plain/`
+     folder (condensed slices from `skills/curate/scripts/condense.py`, which 2a runs first) after
+     extraction and before any 5a dispatch, asserting in one shell command that `plain/` is gone and
+     no inbox files of the run remain, and recording the result in the report. Condense `.jsonl`
+     captures only (`.md` outputs are briefed by path; slices ≈15k tokens, batched up to ~100k tokens per
+     dispatch, each read whole), brief 2a with `plain/` slice paths and the
+     capture's header fields, never raw capture or inbox paths, and keep candidate ids as `b<k>-cN`.
+     Size 5a per slice as the canonical skill does (high-risk
+     slice opus/high, routine slice opus/medium; client-token or apparent project ID/email/domain
+     candidates go to the high-risk slice), and use `bailiwick-security-review-local`, scoped
+     to security-relevant (including unclear), and client-scoped candidates, for the 5a security pass.
+     Credit spawned-agent reads only from the ≤4000-char clip kept in the slices; if not visible,
+     record "not credited". Treat a freshness claim as `window_unchecked` unless the report records
+     `fetched: yes` for its service.
    - Preserve the same human gate: do not write to `$BAILIWICK/knowledge/` unless the user explicitly approves the proposed batch in this session.
 4. When encrypted dirty-zone backup is enabled in `$BAILIWICK/.bailiwick-sync.json`, run the canonical restore command only when needed:
    - `bash $BAILIWICK/hooks/capture_backup.sh pull`

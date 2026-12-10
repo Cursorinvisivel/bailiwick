@@ -710,6 +710,14 @@ assert_eq "lease loss: the racer's commit stands" "$RACE_TIP" "$(bare rev-parse 
 assert_eq "lease loss: no undo ref left behind" "" "$(git -C "$CMIRROR" for-each-ref refs/bw/pre-compact/capture/leasebr)"
 assert_contains "lease loss reaches the health shard, hashed" "compact skipped" "$BAILIWICK_HOME/health/central.jsonl"
 assert_not_contains "health carries no relpath or repo key" "$RK" "$(cat "$BAILIWICK_HOME/health/central.jsonl")"
+# The refusal's stderr reaches the health line, sanitised: git names the lease failure, while the
+# branch name and the remote URL (tokens holding `/`) are dropped.
+lease_line="$(grep 'push-rejected' "$BAILIWICK_HOME/health/central.jsonl" | tail -1)"
+assert_contains "lease loss health line carries a reason" "push-rejected; reason: " "$lease_line"
+assert_contains "the reason is git's refusal as a fixed code" "push-rejected; reason: stale-info" "$lease_line"
+assert_not_contains "the reason copies no free text" "stale info" "$lease_line"
+assert_not_contains "the reason drops the remote URL" "file:" "$lease_line"
+assert_not_contains "the reason drops the branch name" "capture/leasebr" "$lease_line"
 
 echo "== compact: a second run is a no-op; a capture curated later leaves on the next run"
 out="$(compact_c --retain-days 30 2>&1)"
@@ -731,6 +739,8 @@ mv "$CMIRROR/.git/hooks/pre-push" "$CMIRROR/.git/hooks/pre-push.off"
 assert_contains "own branch skipped while ahead" "status=skipped:unpushed-commits" "$out"
 assert_eq "unpushed mirror commit kept" "$AHEAD_TIP" "$(git -C "$CMIRROR" rev-parse HEAD)"
 assert_eq "own remote branch not moved" "$OWN_REMOTE" "$(bare rev-parse capture/central)"
+assert_contains "the failed drain's reason reaches the skip's health line" "unpushed-commits; reason: " \
+  "$(grep 'unpushed-commits' "$BAILIWICK_HOME/health/central.jsonl" | tail -1)"
 compact_c --retain-days 30 >/dev/null 2>&1   # drains the stranded commit
 assert_eq "stranded commit drained once the push works" "0" "$(git -C "$CMIRROR" rev-list --count origin/capture/central..capture/central 2>/dev/null)"
 
@@ -1365,5 +1375,207 @@ sh_push >/dev/null 2>&1
 assert_no_file "the shadow capture left raw/" "$SHRAW/sh.jsonl"
 assert_eq "the shadow capture is in raw/.curated/" "SHADOW-CURATED" "$(cat "$SHRAW/.curated/sh.jsonl" 2>/dev/null)"
 assert_no_dir "the seeded path is not created for a shadow repo" "$SHPROJ/.bailiwick-outputs"
+
+# ---- batched purge ---------------------------------------------------------------------------------
+# /curate purges a whole run's blobs in ONE call: one lock, one push per touched branch. A dedicated
+# bare repo whose post-receive hook logs every ref update counts the pushes per branch.
+BBARE="$T_SANDBOX/batch.git"; git init -q --bare "$BBARE"
+BCOUNT="$T_SANDBOX/batch-pushes.log"; : > "$BCOUNT"
+printf '#!/bin/sh\nwhile read o n r; do echo "$r" >> "%s"; done\n' "$BCOUNT" > "$BBARE/hooks/post-receive"
+chmod +x "$BBARE/hooks/post-receive"
+bbare() { git -C "$BBARE" "$@"; }
+pushes_to() { grep -cx "refs/heads/$1" "$BCOUNT" || true; }
+BTMP="$T_SANDBOX/tmp-batch"; mkdir -p "$BTMP"
+b_mach() {  # <inst> <machine>: config for a batch-test machine
+  cat > "$1/.bailiwick-sync.json" <<EOF
+{ "role": "satellite", "machine": "$2",
+  "capture_backup": { "enabled": true, "confidentiality_ack": true,
+    "repo": "file://$BBARE", "gpg_recipients": ["$FPR"], "branch": "capture/$2", "throttle_minutes": 0 } }
+EOF
+}
+BINST1="$T_SANDBOX/inst-b1"; t_make_instance "$BINST1"; b_mach "$BINST1" batsat
+BINST2="$T_SANDBOX/inst-b2"; t_make_instance "$BINST2"; b_mach "$BINST2" batsat2
+BPROJ1="$T_SANDBOX/proj-b1"; mkdir -p "$BPROJ1/.bailiwick-outputs/raw"
+BPROJ2="$T_SANDBOX/proj-b2"; mkdir -p "$BPROJ2/.bailiwick-outputs/raw"
+for i in 1 2 3 4 5; do echo "BATCH-$i" > "$BPROJ1/.bailiwick-outputs/raw/bt$i.jsonl"; done
+for i in 1 2 3; do echo "OTHER-$i" > "$BPROJ2/.bailiwick-outputs/raw/ot$i.jsonl"; done
+echo '{"hook_event_name":"SessionEnd"}' | CLAUDE_PROJECT_DIR="$BPROJ1" XDG_CACHE_HOME="$T_SANDBOX/cache-b1" \
+  bash "$BINST1/hooks/capture_backup.sh" push >/dev/null 2>&1
+echo '{"hook_event_name":"SessionEnd"}' | CLAUDE_PROJECT_DIR="$BPROJ2" XDG_CACHE_HOME="$T_SANDBOX/cache-b2" \
+  bash "$BINST2/hooks/capture_backup.sh" push >/dev/null 2>&1
+bpurge() { TMPDIR="$BTMP" XDG_CACHE_HOME="$T_SANDBOX/cache-b1" bash "$BINST1/hooks/capture_backup.sh" purge "$@"; }
+btree() { bbare ls-tree -r --name-only "capture/$1" 2>/dev/null; }
+brel() { btree "$1" | grep "/$2\.jsonl\.gpg\$" | head -1; }
+B1="$(brel batsat bt1)"; B2="$(brel batsat bt2)"; B3="$(brel batsat bt3)"; B4="$(brel batsat bt4)"; B5="$(brel batsat bt5)"
+O1="$(brel batsat2 ot1)"; O2="$(brel batsat2 ot2)"; O3="$(brel batsat2 ot3)"
+BRK="$(printf '%s' "$B1" | cut -d/ -f2)"
+BHEALTH="$BAILIWICK_HOME/health/batsat.jsonl"
+sha_b() { printf '%s' "$1" | sha256sum | awk '{print $1}'; }
+
+echo "== batched purge: usage, and a single argument behaves as before"
+out="$(bpurge 2>&1)"; rc=$?
+assert_exit "no relpath is a usage error" 2 "$rc"
+assert_contains "the usage names the batch form" "purge <relpath> [<relpath> ...]" "$out"
+out="$(bpurge "" 2>&1)"; rc=$?
+assert_exit "an empty relpath is the same usage error" 2 "$rc"
+# As before the batch form: an absent blob still gets its tombstone (the source may be un-retired
+# somewhere), so only the repeat finds nothing new.
+bpurge "batsat/$BRK/never-there.jsonl.gpg" >/dev/null 2>&1
+out="$(bpurge "batsat/$BRK/never-there.jsonl.gpg" 2>&1)"; rc=$?
+assert_exit "single arg, nothing to purge: exit 0" 0 "$rc"
+assert_contains "single arg, nothing to purge: said so" "nothing new to purge: batsat/$BRK/never-there.jsonl.gpg" "$out"
+out="$(bpurge "batsat/$BRK/bare-session" 2>&1)"; rc=$?
+assert_exit "a bare session name is refused: exit 1" 1 "$rc"
+assert_contains "a relpath without .jsonl.gpg/.md.gpg is refused" "refused relpath" "$out"
+: > "$BCOUNT"
+out="$(bpurge "$B5" 2>&1)"; rc=$?
+assert_exit "single-arg purge exits 0" 0 "$rc"
+assert_contains "single-arg purge echoes the blob" "[backup] purged $B5" "$out"
+assert_not_contains "single-arg purge removed the blob" "bt5.jsonl.gpg" "$(btree batsat)"
+assert_eq "single-arg purge: one push" "1" "$(pushes_to capture/batsat)"
+
+echo "== batched purge: several blobs on our branch, one push"
+: > "$BCOUNT"
+before="$(bbare rev-list --count capture/batsat)"
+out="$(bpurge "$B1" "./$B2" "$B1" 2>&1)"; rc=$?
+assert_exit "own batch exits 0" 0 "$rc"
+after="$(btree batsat)"
+assert_not_contains "first named blob gone" "bt1.jsonl.gpg" "$after"
+assert_not_contains "second named blob gone (leading ./ accepted)" "bt2.jsonl.gpg" "$after"
+assert_contains "unnamed blob survives" "bt3.jsonl.gpg" "$after"
+assert_contains "unnamed blob survives (2)" "bt4.jsonl.gpg" "$after"
+assert_eq "exactly one push for the whole batch" "1" "$(pushes_to capture/batsat)"
+assert_eq "one tombstone commit per distinct blob (duplicate ignored)" "$((before + 2))" "$(bbare rev-list --count capture/batsat)"
+man="$(bbare show capture/batsat:.purged)"
+assert_contains "first blob tombstoned" "$(sha_b "$B1")" "$man"
+assert_contains "second blob tombstoned" "$(sha_b "$B2")" "$man"
+assert_contains "per-blob echo (1)" "[backup] purged $B1" "$out"
+assert_contains "per-blob echo (2)" "[backup] purged $B2" "$out"
+msgs="$(bbare log -2 --format=%s capture/batsat)"
+assert_contains "commit messages are hash-only" "purge: $(sha_b "$B1" | cut -c1-12) (curated)" "$msgs"
+assert_not_contains "commit messages carry no repo key" "$BRK" "$msgs"
+
+echo "== batched purge: our branch and another machine's in one call"
+: > "$BCOUNT"
+out="$(bpurge "$B3" "$O1" "$O2" "ghostsat/$BRK/nope.jsonl.gpg" 2>&1)"; rc=$?
+assert_exit "mixed batch exits 0" 0 "$rc"
+assert_not_contains "own blob gone" "bt3.jsonl.gpg" "$(btree batsat)"
+after2="$(btree batsat2)"
+assert_not_contains "foreign blob 1 gone" "ot1.jsonl.gpg" "$after2"
+assert_not_contains "foreign blob 2 gone" "ot2.jsonl.gpg" "$after2"
+assert_contains "unnamed foreign blob survives" "ot3.jsonl.gpg" "$after2"
+assert_contains "foreign tombstones on the foreign branch" "$(sha_b "$O2")" "$(bbare show capture/batsat2:.purged)"
+assert_eq "one push to our branch" "1" "$(pushes_to capture/batsat)"
+assert_eq "one push to the other machine's branch" "1" "$(pushes_to capture/batsat2)"
+assert_contains "foreign per-blob echo" "[backup] purged $O1 (branch capture/batsat2)" "$out"
+assert_contains "an unheld blob is nothing to purge" "no branch holds ghostsat/$BRK/nope.jsonl.gpg" "$out"
+assert_eq "no purge worktree left registered" "1" "$(git -C "$T_SANDBOX/cache-b1/bailiwick/capture-mirror" worktree list | grep -c .)"
+assert_eq "no purge temp dir left behind" "" "$(ls "$BTMP")"
+assert_eq "the main worktree stays on our branch" "capture/batsat" "$(git -C "$T_SANDBOX/cache-b1/bailiwick/capture-mirror" rev-parse --abbrev-ref HEAD)"
+
+echo "== batched purge: a refused push exits 1 with a sanitised reason; a re-run settles it"
+# The remote's message names a relpath, as a real one can: the reason keeps the words, drops the path.
+cat > "$BBARE/hooks/pre-receive" <<EOF
+#!/bin/sh
+echo "rejected: $B4 exceeds the push size limit" >&2
+exit 1
+EOF
+chmod +x "$BBARE/hooks/pre-receive"
+out="$(bpurge "$B4" "$O3" 2>&1)"; rc=$?
+assert_exit "refused pushes exit 1" 1 "$rc"
+assert_contains "own refusal echoed" "purge committed in mirror; push failed" "$out"
+assert_contains "foreign refusal echoed" "purge push failed for capture/batsat2" "$out"
+own_line="$(grep "purge push failed ($(sha_b "$B4" | cut -c1-12))" "$BHEALTH" | tail -1)"
+for_line="$(grep "purge push failed ($(sha_b "$O3" | cut -c1-12) on capture/batsat2)" "$BHEALTH" | tail -1)"
+assert_contains "own health line carries the reason code" "; reason: size-limit" "$own_line"
+assert_not_contains "the reason copies none of the remote's words" "exceeds" "$own_line"
+assert_contains "foreign health line carries the reason code" "; reason: size-limit" "$for_line"
+assert_eq "the own refusal is echoed once per branch, not per blob" "1" "$(printf '%s\n' "$out" | grep -c 'purge committed in mirror; push failed')"
+assert_not_contains "no relpath in the health shard" "bt4.jsonl" "$(cat "$BHEALTH")"
+assert_not_contains "no repo key in the health shard" "$BRK" "$(cat "$BHEALTH")"
+assert_contains "blob still on origin after the refusal" "bt4.jsonl.gpg" "$(btree batsat)"
+rm -f "$BBARE/hooks/pre-receive"
+out="$(bpurge "$B4" "$O3" 2>&1)"; rc=$?
+assert_exit "re-run after the refusal exits 0" 0 "$rc"
+assert_not_contains "re-run drains our stranded tombstone" "bt4.jsonl.gpg" "$(btree batsat)"
+assert_not_contains "re-run purges the foreign blob" "ot3.jsonl.gpg" "$(btree batsat2)"
+
+echo "== batched purge: relpaths are blob paths, never git pathspec globs"
+# Each would be a pathspec: `<m>/*` empties a branch, `.purged` (or a `..` path to it) wipes the
+# tombstone manifest. All are refused before the lock; nothing on any branch moves.
+BMIRROR="$T_SANDBOX/cache-b1/bailiwick/capture-mirror"
+own_tip="$(bbare rev-parse capture/batsat)"; for_tip="$(bbare rev-parse capture/batsat2)"
+mir_tip="$(git -C "$BMIRROR" rev-parse HEAD)"; mir_man="$(cat "$BMIRROR/.purged")"
+for bad in "batsat/*" "batsat2/*" "batsat/../.purged" ".purged" "../$BRK/x.jsonl.gpg" "batsat/../x.jsonl.gpg" \
+           "batsat/./x.jsonl.gpg" "batsat/$BRK/x.jsonl" "batsat/$BRK/x.txt.gpg" "batsat/$BRK/a/x.jsonl.gpg" \
+           "batsat/$BRK"$'\t'"x/y.jsonl.gpg" "batsat/$BRK/x"$'\001'".jsonl.gpg" \
+           "batsat~1/$BRK/s.jsonl.gpg" "batsat@{0}/$BRK/s.jsonl.gpg" "batsat:f/$BRK/s.jsonl.gpg" \
+           "batsat^0/$BRK/s.jsonl.gpg" "x~1/k/s.jsonl.gpg" "x@{0}/k/s.jsonl.gpg" "x:f/k/s.jsonl.gpg"; do
+  out="$(bpurge "$bad" 2>&1)"; rc=$?
+  assert_exit "refused relpath exits 1: $bad" 1 "$rc"
+  assert_contains "refusal is explained: $bad" "refused relpath" "$out"
+done
+assert_eq "our branch untouched by refused relpaths" "$own_tip" "$(bbare rev-parse capture/batsat)"
+assert_eq "the other branch untouched by refused relpaths" "$for_tip" "$(bbare rev-parse capture/batsat2)"
+assert_eq "mirror branch untouched by refused relpaths" "$mir_tip" "$(git -C "$BMIRROR" rev-parse HEAD)"
+assert_eq "mirror tombstone manifest untouched" "$mir_man" "$(cat "$BMIRROR/.purged")"
+assert_contains "remote tombstone manifest still there" "$(sha_b "$B1")" "$(bbare show capture/batsat:.purged)"
+
+echo "== batched purge: a refused relpath does not block the valid ones, but the call exits 1"
+for i in 6 7 8; do echo "BATCH-$i" > "$BPROJ1/.bailiwick-outputs/raw/bt$i.jsonl"; done
+echo '{"hook_event_name":"SessionEnd"}' | CLAUDE_PROJECT_DIR="$BPROJ1" XDG_CACHE_HOME="$T_SANDBOX/cache-b1" \
+  bash "$BINST1/hooks/capture_backup.sh" push >/dev/null 2>&1
+B6="$(brel batsat bt6)"; B7="$(brel batsat bt7)"; B8="$(brel batsat bt8)"
+assert_contains "fresh blobs reached origin" "bt8.jsonl.gpg" "$(btree batsat)"
+out="$(bpurge "batsat/*" "$B6" 2>&1)"; rc=$?
+assert_exit "mixed valid + refused exits 1" 1 "$rc"
+assert_contains "the valid blob is still purged" "[backup] purged $B6" "$out"
+assert_not_contains "valid blob gone from origin" "bt6.jsonl.gpg" "$(btree batsat)"
+assert_contains "the glob emptied nothing" "bt7.jsonl.gpg" "$(btree batsat)"
+
+echo "== batched purge: a glob character in a valid-shaped relpath is literal, never a pathspec"
+# `<m>/<key>/*.jsonl.gpg` has the blob shape, so it is accepted — and must match only a file literally
+# named `*.jsonl.gpg` (none): every real blob on the branch survives, only the tombstone moves.
+glob_tip="$(bbare rev-parse capture/batsat)"
+out="$(bpurge "batsat/$BRK/*.jsonl.gpg" "batsat/$BRK/bt?.jsonl.gpg" "batsat/$BRK/[b]t7.jsonl.gpg" 2>&1)"; rc=$?
+assert_exit "literal glob relpaths exit 0 (nothing matched)" 0 "$rc"
+tg="$(btree batsat)"
+assert_contains "the * did not match bt7" "bt7.jsonl.gpg" "$tg"
+assert_contains "the * did not match bt8" "bt8.jsonl.gpg" "$tg"
+assert_eq "only the tombstone manifest changed" ".purged" "$(bbare diff-tree -r --name-only "$glob_tip" capture/batsat)"
+
+echo "== batched purge: a legacy repo-key segment with a space or + is purged, not stranded"
+# Older layouts and the unsanitised basename fallback wrote such keys; plant one directly on origin.
+LEG="batsat/legacy key+1/sess-legacy.jsonl.gpg"
+mkdir -p "$BMIRROR/batsat/legacy key+1"
+echo "LEGACY-CIPHER" > "$BMIRROR/$LEG"; echo "LEGACY-KEEP" > "$BMIRROR/batsat/legacy key+1/keep.jsonl.gpg"
+git -C "$BMIRROR" add -- "batsat/legacy key+1" >/dev/null 2>&1
+git -C "$BMIRROR" -c user.name=t -c user.email=t@t commit -qm "legacy blobs" >/dev/null 2>&1
+git -C "$BMIRROR" push -q origin HEAD:capture/batsat >/dev/null 2>&1
+assert_contains "legacy blob reached origin" "legacy key+1/sess-legacy.jsonl.gpg" "$(btree batsat)"
+out="$(bpurge "$LEG" 2>&1)"; rc=$?
+assert_exit "legacy relpath purge exits 0" 0 "$rc"
+assert_contains "legacy purge echoed" "[backup] purged $LEG" "$out"
+tl="$(btree batsat)"
+assert_not_contains "legacy blob gone from origin" "sess-legacy.jsonl.gpg" "$tl"
+assert_contains "its sibling in the same key dir survives" "legacy key+1/keep.jsonl.gpg" "$tl"
+assert_contains "legacy blob tombstoned" "$(sha_b "$LEG")" "$(bbare show capture/batsat:.purged)"
+
+echo "== batched purge: origin's copy of our branch moved on (another key-holder's purge) — rebased, not stuck"
+# batsat2 purges one of OUR blobs from its machine: origin/capture/batsat gains a commit our mirror lacks.
+TMPDIR="$BTMP" XDG_CACHE_HOME="$T_SANDBOX/cache-b2" bash "$BINST2/hooks/capture_backup.sh" purge "$B7" >/dev/null 2>&1
+other_tip="$(bbare rev-parse capture/batsat)"
+assert_eq "our mirror is one commit behind origin before the purge" "$(git -C "$BMIRROR" rev-parse HEAD)" "$(bbare rev-parse "$other_tip^")"
+out="$(bpurge "$B8" 2>&1)"; rc=$?
+assert_exit "purge on a moved-on branch exits 0" 0 "$rc"
+assert_contains "and says so" "[backup] purged $B8" "$out"
+t8="$(btree batsat)"
+assert_not_contains "our purge reached origin" "bt8.jsonl.gpg" "$t8"
+assert_not_contains "the other key-holder's purge stands" "bt7.jsonl.gpg" "$t8"
+assert_eq "origin kept the other key-holder's commit" "0" "$(git -C "$BBARE" merge-base --is-ancestor "$other_tip" capture/batsat && echo 0 || echo 1)"
+man8="$(bbare show capture/batsat:.purged)"
+assert_contains "manifest keeps the other key-holder's tombstone" "$(sha_b "$B7")" "$man8"
+assert_contains "manifest gains ours" "$(sha_b "$B8")" "$man8"
+assert_eq "mirror and origin agree afterwards" "$(bbare rev-parse capture/batsat)" "$(git -C "$BMIRROR" rev-parse HEAD)"
 
 t_summary

@@ -281,6 +281,10 @@ def test_shape_deny_across_adapters(signing_repo, adapter):
     "/home/me/toolkit/hooks/capture_backup.sh",
     'bash "$BAILIWICK/hooks/capture_backup.sh" push',
     "bash /home/me/toolkit/hooks/capture_backup.sh retract",
+    # /curate's batched purge: one call, many relpaths (literal verb, so exempt however many args).
+    "bash $BAILIWICK/hooks/capture_backup.sh purge a/b/x.jsonl.gpg a/b/y.md.gpg c/d/z.jsonl.gpg",
+    'bash "$BAILIWICK/hooks/capture_backup.sh" purge a/b/x.jsonl.gpg a/b/y.md.gpg c/d/z.jsonl.gpg',
+    "bash /home/me/toolkit/hooks/capture_backup.sh purge 'a/b/x.jsonl.gpg' 'c/d/z.md.gpg'",
     "git -C /home/me/.cache/bailiwick/capture-mirror push",
     "git -C /home/me/.cache/bailiwick/capture-mirror commit -m snapshot",
 ])
@@ -316,6 +320,40 @@ def test_mirror_exemption_is_not_an_exfil_channel(cmd):
 def test_exempt_substring_does_not_disarm_tiers(cmd):
     rc, parsed = run_guard(cmd)
     assert decision_of(parsed) == "ask", f"{cmd!r} must not ride the capture exemption"
+
+
+# A command or process substitution runs BEFORE the script, whatever literal verb it then gets, so a
+# segment holding one is never exempt: it falls through to the normal tiers, which judge the inner
+# command. Same engine for every adapter (main(adapter) -> _evaluate), checked on all three.
+_SUBSTITUTION_RIDERS = [
+    "bash /home/me/toolkit/hooks/capture_backup.sh purge $(terraform destroy -auto-approve)",
+    "bash /home/me/toolkit/hooks/capture_backup.sh purge x <(gcloud projects delete p -q)",
+    "bash /home/me/toolkit/hooks/capture_backup.sh retract `git push --force origin main`",
+    "bash /home/me/toolkit/hooks/capture_backup.sh push $(rm -rf ~/x)",
+    "git -C /home/me/.cache/bailiwick/capture-mirror push $(terraform destroy -auto-approve)",
+]
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex", "gemini"])
+@pytest.mark.parametrize("cmd", _SUBSTITUTION_RIDERS)
+def test_substitution_voids_capture_exemption(cmd, adapter):
+    rc, parsed = run_guard(cmd, adapter=adapter)
+    assert decision_of(parsed, adapter) == EXPECTED_VERB[adapter], \
+        f"{cmd!r} ({adapter}) must not ride the capture exemption"
+
+
+@pytest.mark.parametrize("adapter", ["claude", "codex", "gemini"])
+def test_quoted_relpath_purge_stays_exempt(adapter):
+    cmd = "bash /home/me/toolkit/hooks/capture_backup.sh purge 'a/b/x.jsonl.gpg' \"c/d/y.md.gpg\""
+    rc, parsed = run_guard(cmd, adapter=adapter)
+    assert parsed is None, f"{cmd!r} ({adapter}) is a literal-verb purge and must stay exempt"
+
+
+@pytest.mark.parametrize("cmd", ["echo $(rm -rf /x)", "echo `rm -rf /x`", "(rm -rf /x)",
+                                 "cat <(rm -rf /x)"])
+def test_rm_opening_a_substitution_asks(cmd):
+    rc, parsed = run_guard(cmd)
+    assert decision_of(parsed) == "ask", f"{cmd!r}: rm is still a command word there"
 
 
 # `capture_backup.sh compact` force-pushes a rewritten backup history: the exemption exists because
@@ -410,6 +448,9 @@ def test_compact_ask_is_unanchored(cmd):
     f"bash {_S} compact{{,}}",
     f"bash {_S} $'compact'",
     f"bash {_S} frobnicate",
+    # A non-literal verb stays an ask however many relpath-shaped arguments follow it.
+    f"bash {_S} $M a/b/x.jsonl.gpg a/b/y.md.gpg c/d/z.jsonl.gpg",
+    f'bash "$BAILIWICK/hooks/capture_backup.sh" "$VERB" a/b/x.jsonl.gpg a/b/y.md.gpg',
     f"{_S} $M",
     f"nice bash {_S} $M",
     f"cat $(bash {_S} $M)",

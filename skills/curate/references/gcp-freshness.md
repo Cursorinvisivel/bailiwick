@@ -66,8 +66,12 @@ budget**, at most **10 distinct requested or tool-exposed URLs** (including disc
 exposed redirect destinations),
 and at most 5 selected notes; retries and follow-up research share the same budget. Default
 announcement window: **90 days before the run date**, inclusive. Also check older still-effective
-deprecation/lifecycle notices and current documentation needed to verify a selected claim. State
-these date boundaries explicitly. Stop at the first exhausted budget and report what remains.
+deprecation/lifecycle notices and current documentation needed to verify a selected claim.
+**Reserve the window first:** the first fetch for each selected service is its registry
+release-notes discovery URL (plus its `deprecations` URL, where listed, for a lifecycle claim);
+only then spend the rest of the 10 on documentation pages. Put this order in the dispatch prompt;
+an orchestrator preference for specific pages never displaces it. State these date
+boundaries explicitly. Stop at the first exhausted budget and report what remains.
 Hidden intermediate hops are uncountable transport overhead, not a verified network-request cap.
 
 Use native asynchronous/background delegation only when available in this runtime; continue
@@ -120,6 +124,15 @@ Do not refresh `last_validated`, promote confidence, change telemetry, or write 
 returns a report; only the orchestrator persists it. Recommendations are proposals, not adopted
 KB instructions.
 
+**`window_unchecked`:** fail-closed. A claim is treated as `window_unchecked` unless the report
+records its service's release-notes window as `fetched: yes` (as defined in
+[`agents/cloud-research-freshness.md`](../../../agents/cloud-research-freshness.md)); a missing
+record, including in an old report, counts as unchecked. The agent marks such claims in the report,
+and the orchestrator applies the same rule when persisting and when a later curation reads it. Such a claim may still carry doc-page evidence into a
+correction candidate, but it must never be used to refresh `last_validated` or to confirm the note
+as current, and it can never be `Revalidated`. This does not change the terminal state: `completed`
+keeps its meaning above.
+
 ## Persist and collect
 
 Before session end, collect the agent result and update the existing run report to one terminal
@@ -139,6 +152,7 @@ Every report must contain:
 - Exact coverage: assessed claims, selected-but-unassessed claims, unselected note IDs/services,
   unsupported registry services, unavailable sources, and budget limits reached. Metadata-only
   inventory may identify unselected notes; do not load more content merely to describe coverage.
+  Per selected service: `release-notes window fetched: yes|no`.
 - A clear statement that no knowledge, confidence, validation date, or telemetry was changed.
 - `freshness_only_ids` identifying notes read solely for this maintenance check. Surface the run
   ID and this list in the main session too: capture hooks can automatically emit loaded/applied
@@ -148,8 +162,8 @@ Every report must contain:
 A **later** `/curate` gathers only `status: completed` reports in its initial snapshot. Memory
 checks snapshots/hashes against current notes, deduplicates, and proposes changes through existing
 approval routing. A changed note needs fresh comparison. Positive revalidation may propose an
-approved validation-date update, never an unattended refresh. Inconclusive results cannot refresh
-the date. Research reads are not project reuse and must not generate Retrieval Feedback credits.
+approved validation-date update, never an unattended refresh. Inconclusive and `window_unchecked`
+results cannot refresh the date. Research reads are not project reuse and must not generate Retrieval Feedback credits.
 
 Retire a completed report only after its candidates have been handled (approved, held, or rejected)
 using the canonical processed-input rules. Never retire running, partial, failed, or current-run

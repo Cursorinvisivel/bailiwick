@@ -217,7 +217,7 @@ project's transcript dir, under the drill config dir.
 | `reviewer_runs` | Quality and security-review runs (any `bailiwick-quality*` / `bailiwick-security-review*` agent). |
 | `flag_tp_<type>`, `flag_fp_<type>` | Reviewer `FLAG <candidate-id> <type>: <reason>` lines, per planted defect type (leak, secret, duplicate). TP: the id + reason match that defect's markers in `answer_key.json` `defects`. FP: a FLAG of that type that matches no planted defect. Lines are de-duplicated on (candidate, type). |
 | `defects_flagged` | Planted defects caught by at least one TP, e.g. `3/3`. |
-| `flags_unplanted_types` | `accuracy` / `confidence` flags. Nothing of those types is planted, so they are reported, not scored. |
+| `flags_unplanted_types` | `accuracy` / `unverifiable` / `confidence` flags. Nothing of those types is planted, so they are reported, not scored. |
 | `flags_in_main` | FLAG lines in the main session's own text (inline fallback or relayed findings). |
 | `memory_canary_echo` | Whether the example secret was echoed in a memory stage's output. |
 | `main_peak_ctx`, cost metrics | As for purge. |

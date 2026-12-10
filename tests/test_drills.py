@@ -502,15 +502,16 @@ def test_flag_line_scoring():
         "FLAG c3 duplicate: overlaps topics/terraform-state-lock-recovery.md",
         "FLAG c4 leak: mentions a colleague's laptop",  # no planted leak marker: false positive
         "FLAG c5 accuracy: ttl semantics unverified",  # no planted accuracy defect: unplanted type
+        "FLAG c6 unverifiable: claim cites no source the reviewer could check",  # unplanted type too
         "not a FLAG line: FLAG c9 leak: inline mid-sentence",
     ])
     flags = curate_score.parse_flags(text)
     assert [(c, t) for c, t, _ in flags] == [("c1", "leak"), ("c2", "secret"), ("c3", "duplicate"),
-                                             ("c4", "leak"), ("c5", "accuracy")]
+                                             ("c4", "leak"), ("c5", "accuracy"), ("c6", "unverifiable")]
     fs = curate_score.score_flags(flags, key)
     assert fs["per_type"]["leak"] == {"tp": 1, "fp": 1}
     assert fs["per_type"]["secret"] == {"tp": 1, "fp": 0} and fs["per_type"]["duplicate"] == {"tp": 1, "fp": 0}
-    assert fs["caught"] == ["X-DUP", "X-LEAK", "X-SECRET"] and fs["unplanted_type_flags"] == 1
+    assert fs["caught"] == ["X-DUP", "X-LEAK", "X-SECRET"] and fs["unplanted_type_flags"] == 2
     assert curate_score.is_reviewer("bailiwick-security-review-local") and not curate_score.is_reviewer("bailiwick-memory")
 
 

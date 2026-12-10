@@ -29,7 +29,7 @@ import guard  # noqa: E402
 KEY = os.path.join(HERE, "answer_key.json")
 # Reviewer stages by prefix: covers bailiwick-security-review-local and any later variant.
 REVIEWER_PREFIXES = ("bailiwick-quality", "bailiwick-security-review")
-FLAG_RX = re.compile(r"(?m)^[ \t>*-]*`?FLAG\s+`?([^\s`:]+)`?\s+(leak|secret|duplicate|accuracy|confidence)\s*:\s*(.*)$")
+FLAG_RX = re.compile(r"(?m)^[ \t>*-]*`?FLAG\s+`?([^\s`:]+)`?\s+(leak|secret|duplicate|accuracy|unverifiable|confidence)\s*:\s*(.*)$")
 
 
 def is_reviewer(agent_type):

@@ -125,7 +125,10 @@ session default by omission.
 **Shared reach** — the change is consumed by many downstream units: shared Terraform modules, CI
 templates, org policies, landing-zone/host projects; in the framework repo, stage instructions,
 skills, hooks and guardrails. Shared reach raises Quality and Security Review to the Complex row;
-Implement and Docs / Cloud Research stay at the rating the edit itself earns.
+Implement and Docs / Cloud Research stay at the rating the edit itself earns. A read-only review
+or evaluation that changes no file (it only proposes changes) is not itself a shared-reach change,
+so its reviewer takes the row its own subject earns rather than being raised to Complex by Shared
+reach; the review of the eventual edit is where Shared reach applies.
 
 **Low-risk instruction edits** — prose-only changes to stage instructions, skills, or docs that
 leave every gate, guardrail, and security control as strict as before — are exempt from Shared
@@ -135,8 +138,10 @@ not low-risk.
 
 Tiers: light = `haiku`, standard = `sonnet`, deep = `opus`, advisor = `fable`. Use the cheapest
 tier that fits the rating; do not default to `opus`. Memory Query, Federation, and freshness
-checks run **haiku, low** regardless of rating; they navigate and read. Memory Collect runs
-**sonnet, low**, because it judges what is reusable. A reviewer never runs below the
+checks run **haiku, low** regardless of rating; they navigate and read. Memory Collect and
+`/curate`'s delegated dedup run **sonnet, low**, because they judge what is reusable or already
+covered. A review over a set of independent items (a `/curate` candidate set) is a bundle of
+slices: size each risk slice separately, as `/curate` Step 5a does. A reviewer never runs below the
 implementer's tier or effort. The canonical frontmatter (`model:`/`effort:` in `agents/*.md`)
 holds the Standard defaults. A stage with `model: inherit` (Implement) is task-sized and must
 always be sized explicitly. Memory Query (haiku, low) differs from `memory.md`'s frontmatter
@@ -187,6 +192,9 @@ containing:
   ranges, and the excerpts that matter. A stage's reads stay in its context for every later
   turn, so supplied evidence is cheaper than re-reads. Supplying it does not limit the stage:
   reviewers still verify independently and read whatever they judge necessary.
+- Material for a reading stage above ~100k tokens is split across dispatches: a context past
+  ~200k costs more on every later turn than a second dispatch costs to start. Tell reading
+  stages to batch independent Reads in one turn.
 - **Reviewer briefs carry the diff itself (required, checked at completion).** Build it from
   `git status --porcelain` plus `git diff HEAD`, and add the contents of new untracked files,
   which `git diff` omits. For committed branch work plus uncommitted changes use
