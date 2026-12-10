@@ -10,10 +10,15 @@
 #                    per-machine branch of the dedicated PRIVATE backup repo.
 #   pull [dest]      decrypt every blob — this machine's worktree AND every other capture/*
 #                    branch — into <dest> (default $BAILIWICK_ROOT/.bailiwick-inbox/raw) for /curate.
-#   purge <relpath>  remove one ciphertext blob from whichever machine's branch holds it
-#                    (post-curate cleanup) and tombstone it in that branch's root .purged
-#                    manifest so push never re-encrypts it while the source capture is still
-#                    un-retired somewhere.
+#   purge <relpath> [<relpath> ...]
+#                    remove ciphertext blobs from whichever machine's branch holds each one
+#                    (post-curate cleanup) and tombstone them in that branch's root .purged
+#                    manifest so push never re-encrypts them while the source capture is still
+#                    un-retired somewhere. One batch: one lock, one push per touched branch.
+#                    Exit 0 = every blob purged or nothing to purge; 1 = at least one relpath
+#                    refused, a push failed, or a branch could not be staged (re-running the same
+#                    command retries only the push/staging cases — a refused relpath must be
+#                    corrected first); 2 = no relpath.
 #   retract          drain the purge-session ledger ($BAILIWICK_HOME/backup-retract.pending plus any
 #                    .pending.spool-* file, hashed relpaths only) on this machine's branch. Run
 #                    detached by capture_session.py; every push retries what is left. Entries
@@ -148,10 +153,15 @@ BW_HOME="${BAILIWICK_HOME:-$HOME/.bailiwick}"
 # Stop push or a /curate pull/purge. mkdir is atomic and portable (no flock on macOS).
 # Usage: mirror_lock <max-wait-seconds>   — returns 1 if still busy after waiting.
 LOCK="$MIRROR.lock"
-HB_PID=""; CP_TMP=""
+HB_PID=""; CP_TMP=""; PURGE_WT=""
 on_exit() {
   if [ -n "$HB_PID" ]; then kill "$HB_PID" 2>/dev/null || true; fi
   if [ -n "$CP_TMP" ]; then rm -rf "$CP_TMP" 2>/dev/null || true; fi
+  if [ -n "$PURGE_WT" ]; then
+    git -C "$MIRROR" worktree remove -f "$PURGE_WT/w" 2>/dev/null || true
+    git -C "$MIRROR" worktree prune 2>/dev/null || true
+    rm -rf "$PURGE_WT" 2>/dev/null || true
+  fi
   rmdir "$LOCK" 2>/dev/null || true
 }
 mirror_lock() {
@@ -226,6 +236,37 @@ ensure_mirror() {
 # fleet-wide. Blob PATHS keep the readable layout (changing it would orphan every existing blob).
 # Terminal echoes keep the readable name: local and interactive only.
 id12() { printf '%s' "$1" | sha256sum | cut -c1-12; }
+NL=$'\n'; TAB=$'\t'
+
+# Why a push failed, fit for a health line. Pushes stay quiet (-q), but their stderr is the only
+# record of a rejection's cause (a refused multi-GB compact force-push left none). That stderr is
+# never copied: a remote's free text can name paths (client repo keys), hosts, users or hook
+# messages, and the health shard is aggregated fleet-wide. It is classified into ONE fixed code,
+# first match wins (specific causes before the generic "hook declined" / "rejected" they arrive in):
+#   stale-info, size-limit, protected-branch, permission-denied, auth-failed, host-unreachable,
+#   hook-declined, non-fast-forward, other.
+# Empty stderr yields nothing; reason_suffix prints "; reason: <code>", or nothing.
+# Both always succeed: they run in plain assignments under `set -e`.
+push_reason() {  # <captured stderr>
+  local s
+  s="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' || true)"
+  [ -n "${s//[[:space:]]/}" ] || return 0
+  if   [[ "$s" =~ stale\ info ]]; then echo stale-info
+  elif [[ "$s" =~ exceeds|too\ large|too\ big|size\ limit|large\ files\ detected|gh001|http\ 413|entity\ too\ large ]]; then echo size-limit
+  elif [[ "$s" =~ protected\ branch|gh006|branch\ is\ protected|cannot\ force-push ]]; then echo protected-branch
+  elif [[ "$s" =~ permission\ denied|permission\ to\ |access\ denied|forbidden|error:\ 403|write\ access|not\ allowed ]]; then echo permission-denied
+  elif [[ "$s" =~ authentication\ failed|could\ not\ read\ username|could\ not\ read\ password|invalid\ username|bad\ credentials|terminal\ prompts\ disabled|host\ key\ verification\ failed|error:\ 401 ]]; then echo auth-failed
+  elif [[ "$s" =~ could\ not\ resolve|connection\ refused|timed\ out|network\ is\ unreachable|no\ route\ to\ host|failed\ to\ connect|could\ not\ connect|connection\ reset|unable\ to\ access ]]; then echo host-unreachable
+  elif [[ "$s" =~ hook\ declined|declined ]]; then echo hook-declined
+  elif [[ "$s" =~ non-fast-forward|fetch\ first|updates\ were\ rejected ]]; then echo non-fast-forward
+  else echo other
+  fi
+}
+reason_suffix() {  # <captured stderr>
+  local r
+  r="$(push_reason "$1")"
+  if [ -n "$r" ]; then printf '; reason: %s' "$r"; fi
+}
 
 # Machine-generated ciphertext commits: never sign. Inheriting a user's global commit.gpgsign=true
 # makes every Stop/SessionEnd hook fire a pinentry prompt (or hang/fail headless).
@@ -375,26 +416,31 @@ post_push_housekeeping() {
   if git -C "$MIRROR" gc -q --prune=now >/dev/null 2>&1; then rm -f "$flag"; fi
 }
 
-# Push our branch. 0 = pushed, 2 = nothing ahead of origin, 1 = failed (commits stay in the mirror).
+# Push our branch. 0 = pushed, 2 = nothing ahead of origin, 1 = failed (commits stay in the mirror;
+# PUSH_WHY then holds the sanitised reason_suffix of the last refusal, for the caller's health line).
 # Push whenever the mirror is AHEAD of origin, not only when this run committed something: a push
 # killed after commit (SessionEnd timeout, crash, offline) otherwise strands its ciphertext.
+PUSH_WHY=""
 push_branch() {
-  local ahead
+  local ahead perr=""
+  PUSH_WHY=""
   if git -C "$MIRROR" rev-parse -q --verify "refs/remotes/origin/$BRANCH" >/dev/null 2>&1; then
     ahead="$(git -C "$MIRROR" rev-list --count "origin/$BRANCH..$BRANCH" 2>/dev/null || echo 0)"
   else
     ahead="$(git -C "$MIRROR" rev-list --count "$BRANCH" 2>/dev/null || echo 0)"
   fi
   [ "${ahead:-0}" -gt 0 ] || return 2
-  if ! git_id push -q origin "$BRANCH" 2>/dev/null; then
+  if ! perr="$(git_id push -q origin "$BRANCH" 2>&1 >/dev/null)"; then
     if git -C "$MIRROR" fetch -q origin "$BRANCH" 2>/dev/null; then
       # Origin was rewritten between ensure_mirror and this push. Rebasing unrelated histories would
       # replay the whole local history (every blob compact removed) onto origin; ensure_mirror's
       # recovery on the next run replays only the unpushed commits.
-      if ! git -C "$MIRROR" merge-base "$BRANCH" "origin/$BRANCH" >/dev/null 2>&1; then return 1; fi
+      if ! git -C "$MIRROR" merge-base "$BRANCH" "origin/$BRANCH" >/dev/null 2>&1; then
+        PUSH_WHY="$(reason_suffix "$perr")"; return 1
+      fi
       git_id rebase -q "origin/$BRANCH" >/dev/null 2>&1 || rebase_resolve || true
     fi
-    git_id push -q origin "$BRANCH" 2>/dev/null || return 1
+    perr="$(git_id push -q origin "$BRANCH" 2>&1 >/dev/null)" || { PUSH_WHY="$(reason_suffix "$perr")"; return 1; }
   fi
   return 0
 }
@@ -511,9 +557,9 @@ cp_report() {  # <status>
   printf '[compact] branch=%s own=%s marker=%s commits=%s->%s D=%s redacted=%s disk=%s->%s status=%s\n' \
     "$hid" "$own" "$marker" "$total" "$new_total" "$d_n" "$redacted" "$old_disk" "$new_disk" "$1"
 }
-cp_skip() {  # <status> [health-level]
+cp_skip() {  # <status> [health-level] [health-only detail, e.g. a reason_suffix]
   CP_SKIPPED=$((CP_SKIPPED + 1))
-  bw_health capture_backup "${2:-warn}" "compact skipped ($hid: $1)"
+  bw_health capture_backup "${2:-warn}" "compact skipped ($hid: $1${3:-})"
   cp_report "skipped:$1"
 }
 cp_noop() { CP_NOOP=$((CP_NOOP + 1)); cp_report "noop:$1"; }
@@ -637,7 +683,7 @@ sys.exit(1 if paths(sys.argv[1]) & paths(sys.argv[2]) else 0)' "$w/new-added" "$
 
 compact_branch() {  # <branch> <cutoff-epoch> <dry-run 0|1>
   local b="$1" cutoff="$2" dry="$3" hid own=no marker=no total=0 new_total=- d_n=- old_disk=- new_disk=-
-  local tip new="" w cut_line cut folded root c t msg replayed=0 redacted=0 prev_undo
+  local tip new="" w cut_line cut folded root c t msg replayed=0 redacted=0 prev_undo perr="" why
   CP_LAST_PB=""; CP_LAST_NB=""
   hid="$(id12 "$b")"
   if [ "$b" = "$BRANCH" ]; then own=yes; fi
@@ -652,7 +698,7 @@ compact_branch() {  # <branch> <cutoff-epoch> <dry-run 0|1>
     cp_skip non-linear; return 0
   fi
   if [ "$own" = yes ] && [ "$dry" = 0 ]; then
-    if [ "$CP_OWN_AHEAD" != "0" ]; then cp_skip unpushed-commits; return 0; fi
+    if [ "$CP_OWN_AHEAD" != "0" ]; then cp_skip unpushed-commits warn "$PUSH_WHY"; return 0; fi
     if [ -n "$(git -C "$MIRROR" status --porcelain 2>/dev/null || echo dirty)" ]; then cp_skip dirty-worktree; return 0; fi
   fi
   w="$CP_TMP/$hid"; mkdir -p "$w" || { cp_skip tempdir error; return 0; }
@@ -687,13 +733,17 @@ compact_branch() {  # <branch> <cutoff-epoch> <dry-run 0|1>
   # Saved before the push so a success always leaves its undo; put back if the push is refused.
   prev_undo="$(git -C "$MIRROR" rev-parse -q --verify "refs/bw/pre-compact/$b" 2>/dev/null || true)"
   git -C "$MIRROR" update-ref "refs/bw/pre-compact/$b" "$tip" 2>/dev/null || { cp_skip undo-ref-failed error; return 0; }
-  if ! git_id push -q --force-with-lease="refs/heads/$b:$tip" origin "$new:refs/heads/$b" >/dev/null 2>&1; then
+  # The refusal's stderr is kept (sanitised) for the health line and the operator: a rewritten branch
+  # can exceed a host's per-push size limit, and nothing else records why it was refused.
+  if ! perr="$(git_id push -q --force-with-lease="refs/heads/$b:$tip" origin "$new:refs/heads/$b" 2>&1 >/dev/null)"; then
     if [ -n "$prev_undo" ]; then
       git -C "$MIRROR" update-ref "refs/bw/pre-compact/$b" "$prev_undo" 2>/dev/null || true
     else
       git -C "$MIRROR" update-ref -d "refs/bw/pre-compact/$b" 2>/dev/null || true
     fi
-    cp_skip push-rejected; return 0
+    why="$(reason_suffix "$perr")"
+    if [ -n "$why" ]; then echo "[compact] push rejected (branch $hid)$why" >&2; fi
+    cp_skip push-rejected warn "$why"; return 0
   fi
   git -C "$MIRROR" update-ref "refs/remotes/origin/$b" "$new" 2>/dev/null || true
   # When this undo generation was made: its tip's commit date can already be past the window.
@@ -790,6 +840,12 @@ case "$MODE" in
     repo_name="${skey:-}"
     [ -n "$repo_name" ] || repo_name="$(PYTHONPATH="$BAILIWICK_ROOT/hooks" python3 -c 'import sys, capture_session; sys.stdout.write(capture_session.repo_key(sys.argv[1]))' "$PROJECT_DIR" 2>/dev/null || true)"
     [ -n "$repo_name" ] || repo_name="$(basename "$PROJECT_DIR")"
+    # Both basename fallbacks (here and skey's, when python/capture_session fails) are raw: apply
+    # repo_key's own [^A-Za-z0-9._-] -> '-' rule so a new blob path never carries spaces, `+` or
+    # control characters. A no-op on a real repo_key, which is already clean.
+    repo_name="$(printf '%s' "$repo_name" | LC_ALL=C tr '\n' '-' | LC_ALL=C sed 's/[^A-Za-z0-9._-]/-/g')"
+    # `.`, `..` or empty would put blobs at the machine dir or above it: never a usable key.
+    case "$repo_name" in ''|.|..) repo_name="repo";; esac
     destdir="$MIRROR/$mtoken/$repo_name"
     # Purge-session retractions still pending (the detached `retract` was busy/offline/rejected):
     # retry them FIRST, so their tombstones are in the manifest the sweep and loop below read.
@@ -886,7 +942,7 @@ case "$MODE" in
     if [ "$prc" = 2 ]; then pending_done; post_push_housekeeping; exit 0; fi   # nothing ahead: origin already has it all
     if [ "$prc" = 1 ]; then
       unp="$(git -C "$MIRROR" rev-list --count "origin/$BRANCH..$BRANCH" 2>/dev/null || echo '?')"
-      bw_health capture_backup error "push failed ($BRANCH; $unp unpushed commit(s); ciphertext safe in local mirror)"
+      bw_health capture_backup error "push failed ($BRANCH; $unp unpushed commit(s); ciphertext safe in local mirror)$PUSH_WHY"
       [ -z "$DRAINED" ] || bw_health capture_backup warn "purge-session retraction not pushed — $(pending_count) pending (next push retries)"
       echo "[backup] push failed (ciphertext safe in local mirror $MIRROR)" >&2; exit 0
     fi
@@ -984,84 +1040,203 @@ case "$MODE" in
     fi
     ;;
   purge)
-    rel="${2:-}"; rel="${rel#./}"
-    [ -n "$rel" ] || { echo "usage: capture_backup.sh purge <relpath-under-branch>" >&2; exit 2; }
-    # A bare session name matches neither blob (two per session: .jsonl.gpg + .md.gpg) and
-    # exits 0 as "nothing to purge" — warn before it fails quiet.
-    case "$rel" in *.gpg) ;; *) echo "[backup] warning: relpath should end in .jsonl.gpg or .md.gpg — a bare session name never matches (two blobs per session)" >&2;; esac
-    # Logged: capture_session.py also runs this detached (purge-session retraction), where stderr
-    # goes nowhere — a busy mirror must not drop that request silently.
+    shift
+    PURGE_USAGE="usage: capture_backup.sh purge <relpath> [<relpath> ...]   (relpath under the branch, e.g. <machine>/<repo-key>/<session>.jsonl.gpg)"
+    # Normalise (leading ./ off, empties and duplicates out) into one newline-separated list. A blob
+    # relpath never holds a newline (machine token / repo key / session id), so one that does is skipped.
+    rels=""; badrel=0
+    # Checked before the loop: "$@" under `set -u` with no arguments is not safe on every old bash.
+    if [ "$#" -eq 0 ]; then echo "$PURGE_USAGE" >&2; exit 2; fi
+    for a in "$@"; do
+      a="${a#./}"
+      [ -n "$a" ] || continue
+      # Exactly one blob, by shape: <machine>/<repo-key>/<session>.{jsonl,md}.gpg — three non-empty
+      # segments, none `.` or `..`, none holding a control character (TAB/newline are this batch's
+      # separators). The machine segment stays [A-Za-z0-9._-]: it becomes `capture/<machine>` in
+      # rev-parse / worktree add / push, where `~ ^ @ { } :` are revision syntax (`x~1`, `x@{0}`,
+      # `x:f` would resolve to other objects). The repo-key and session segments allow any other
+      # character: older layouts and the unsanitised basename
+      # fallback produced repo keys with spaces, `+` and the like, and refusing them would strand
+      # those blobs. Safe because the rm runs with GIT_LITERAL_PATHSPECS=1 and `--`: `*` or `?` match
+      # only a file of that literal name, and a leading `-` is never an option. The shape still
+      # refuses `<m>/*` (two segments), `.purged` (one) and `<m>/../.purged`, which as pathspecs would
+      # empty a branch or wipe the tombstone manifest; a bare session name matches neither of a
+      # session's two blobs. A leading `-` segment is NOT refused: repo_key maps a leading
+      # non-[A-Za-z0-9._-] character to `-`, so such keys are legitimate.
+      if ! [[ "$a" =~ ^[A-Za-z0-9._-]+/[^/[:cntrl:]]+/[^/[:cntrl:]]+\.(jsonl|md)\.gpg$ ]] \
+         || [[ "/$a/" == */./* ]] || [[ "/$a/" == */../* ]]; then
+        echo "[backup] refused relpath (must be <machine>/<repo-key>/<session>.jsonl.gpg or .md.gpg: machine segment [A-Za-z0-9._-], three segments, no . or .., no control characters) — skipped: $(printf '%s' "$a" | LC_ALL=C tr -c '[:print:]' '?')" >&2
+        badrel=1; continue
+      fi
+      if ! grep -qxF -- "$a" <<<"$rels"; then rels="$rels$a$NL"; fi
+    done
+    if [ -z "$rels" ]; then
+      if [ "$badrel" = 1 ]; then exit 1; fi
+      echo "$PURGE_USAGE" >&2; exit 2
+    fi
+    # Logged: a detached caller's stderr goes nowhere — a busy mirror must not drop the request silently.
     mirror_lock 120 || { bw_health capture_backup warn "purge: mirror busy >120 s — not applied, re-run it"; echo "[backup] capture mirror busy — retry shortly" >&2; exit 1; }
+    lock_heartbeat
     ensure_mirror
-    # Health lines and commit messages name the blob by <sha256(relpath)[:12]>, never the relpath:
+    # Health lines and commit messages name a blob by <sha256(relpath)[:12]>, never the relpath:
     # it carries the repo key (a client-identifying basename) and the session id, and both the
     # fleet-aggregated health shard and the backup repo's history outlive the purge. Terminal echoes
     # keep the relpath (local, interactive). Same reason the `.purged` tombstone is hashed.
-    ph="$(printf '%s' "$rel" | sha256sum | awk '{print $1}')"; h12="$(id12 "$rel")"
-    # Another machine's blob lives on ITS branch (capture/<machine>), which our worktree never
-    # checks out. Purge it there via a throwaway detached worktree — the main worktree must stay
-    # on OUR branch, or the next push's `git add -A` would commit one machine's tree to another's.
-    mach="${rel%%/*}"
-    if [ "$mach" != "$mtoken" ]; then
-      git -C "$MIRROR" fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*' 2>/dev/null || true
-      tbr="capture/$mach"
-      if ! git -C "$MIRROR" rev-parse -q --verify "refs/remotes/origin/$tbr" >/dev/null 2>&1; then
-        # Convention miss (custom branch name): find the branch that actually holds the blob.
-        tbr=""
-        while IFS= read -r b; do
-          [ "$b" = "HEAD" ] && continue
-          git -C "$MIRROR" cat-file -e "origin/$b:$rel" 2>/dev/null && { tbr="$b"; break; }
-        done < <(git -C "$MIRROR" for-each-ref --format='%(refname:short)' refs/remotes/origin 2>/dev/null | sed 's|^origin/||')
-        [ -n "$tbr" ] || { echo "[backup] no branch holds $rel — nothing to purge" >&2; exit 0; }
+    # Group by target branch first: OUR branch (main worktree) vs every other machine's branch, each
+    # handled once — one worktree, one push — however many of its blobs the batch names.
+    own=""; foreign=""; fetched=0
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      tbr="$BRANCH"
+      mach="${rel%%/*}"
+      if [ "$mach" != "$mtoken" ]; then
+        if [ "$fetched" = 0 ]; then
+          git -C "$MIRROR" fetch --quiet origin '+refs/heads/*:refs/remotes/origin/*' 2>/dev/null || true
+          fetched=1
+        fi
+        tbr="capture/$mach"
+        if ! git -C "$MIRROR" rev-parse -q --verify "refs/remotes/origin/$tbr" >/dev/null 2>&1; then
+          # Convention miss (custom branch name): find the branch that actually holds the blob.
+          tbr=""
+          while IFS= read -r b; do
+            [ "$b" = "HEAD" ] && continue
+            if git -C "$MIRROR" cat-file -e "origin/$b:$rel" 2>/dev/null; then tbr="$b"; break; fi
+          done < <(git -C "$MIRROR" for-each-ref --format='%(refname:short)' refs/remotes/origin 2>/dev/null | sed 's|^origin/||')
+          if [ -z "$tbr" ]; then echo "[backup] no branch holds $rel — nothing to purge" >&2; continue; fi
+        fi
       fi
-      wt="$(mktemp -d "${TMPDIR:-/tmp}/bw-purge-wt.XXXXXX")"
-      if ! git -C "$MIRROR" worktree add -q --detach "$wt/w" "origin/$tbr" 2>/dev/null; then
-        rm -rf "$wt"
-        bw_health capture_backup warn "purge: cannot stage worktree for $tbr ($h12)"
-        echo "[backup] cannot stage a worktree for $tbr — purge not applied" >&2; exit 0
+      # A blob that resolves to OUR branch is purged in the main worktree: a detached push to our own
+      # branch would leave the local branch behind origin until the next push rebased it.
+      if [ "$tbr" = "$BRANCH" ]; then own="$own$rel$NL"; else foreign="$foreign$tbr$TAB$rel$NL"; fi
+    done <<EOF
+$rels
+EOF
+    # Every refused relpath was already reported; the valid ones still run, but the call exits 1.
+    prc="$badrel"
+    # Count of the non-empty lines of a newline-separated list (always succeeds).
+    nlines() { printf '%s' "$1" | grep -c . || true; }
+
+    # ---- our branch: per-blob tombstone commits, then ONE drain/push.
+    if [ -n "$own" ]; then
+      # Pending purge-session retractions ride along (own branch only — that is where they live).
+      drain_pending
+      pend="$(pending_hashes)"
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        ph="$(printf '%s' "$rel" | sha256sum | awk '{print $1}')"; h12="$(id12 "$rel")"
+        # Literal pathspecs and `--`: a relpath is data, never a glob (validated above besides).
+        GIT_LITERAL_PATHSPECS=1 git_id rm -q --ignore-unmatch -- "$rel" "$rel.sha256" 2>/dev/null || true
+        # Tombstone in the branch-root manifest so push never re-encrypts this blob (see push loop).
+        # Entries are sha256 of the blob relpath, NOT the path itself: a path-named marker would keep
+        # the client-identifying repo-key in the current tree — exactly what purge_verify.sh residual
+        # --backup-path greps for — while a hashed line matches no prefix and names no client.
+        grep -qx "$ph" "$MIRROR/.purged" 2>/dev/null || { printf '%s\n' "$ph" >> "$MIRROR/.purged"; git_id add -- .purged; }
+        if ! git -C "$MIRROR" diff --cached --quiet 2>/dev/null; then stage_marker; fi
+        git_id commit -q -m "purge: $h12 (curated)" 2>/dev/null || echo "[backup] nothing new to purge: $rel"
+        # A manual purge of a blob the ledger still lists settles that entry too.
+        if grep -qxF -- "$ph" <<<"$pend"; then DRAINED="$(printf '%s\n%s' "$DRAINED" "$ph" | grep . | sort -u || true)"; fi
+      done <<EOF
+$own
+EOF
+      # Always drain: a prior purge's push may have failed, leaving the mirror ahead — "commit
+      # succeeded" and "push attempted" must stay decoupled or stranded commits never flush.
+      # push_branch, not a plain push: origin's copy of OUR branch can gain commits we lack (another
+      # key-holder purging one of our blobs from their machine), and only its fetch + rebase (with
+      # rebase_resolve's .purged union) lets a re-run converge instead of failing non-fast-forward.
+      git_id fetch -q origin "$BRANCH" 2>/dev/null || true
+      nown="$(nlines "$own")"
+      if [ -n "$(git_id rev-list "origin/$BRANCH..$BRANCH" -n1 2>/dev/null)" ]; then
+        bw_health capture_backup info "purge: draining unpushed mirror commit(s) ($nown blob(s) named for $BRANCH)"
       fi
-      wid() { git -C "$wt/w" -c user.name=bailiwick -c user.email=backup@local -c commit.gpgsign=false "$@"; }
-      wid rm -q --ignore-unmatch "$rel" "$rel.sha256" 2>/dev/null || true
-      grep -qx "$ph" "$wt/w/.purged" 2>/dev/null || { printf '%s\n' "$ph" >> "$wt/w/.purged"; wid add .purged; }
-      if wid commit -q -m "purge: $h12 (curated)" 2>/dev/null; then
-        # No local branch to drain from later (the worktree is gone after this run) — a failed
-        # push here is retried by simply re-running the same purge command.
-        wid push -q origin "HEAD:refs/heads/$tbr" 2>/dev/null \
-          && echo "[backup] purged $rel (branch $tbr)" \
-          || { bw_health capture_backup warn "purge push failed ($h12 on $tbr) — re-run to retry"; echo "[backup] purge push failed for $tbr — re-run to retry" >&2; }
+      orc=0; push_branch || orc=$?
+      if [ "$orc" = 0 ]; then
+        while IFS= read -r rel; do
+          if [ -n "$rel" ]; then echo "[backup] purged $rel"; fi
+        done <<EOF
+$own
+EOF
+        pending_done
+      elif [ "$orc" = 2 ]; then
+        if git -C "$MIRROR" rev-parse -q --verify "refs/remotes/origin/$BRANCH" >/dev/null 2>&1; then
+          pending_done   # not ahead of a KNOWN origin branch: origin already holds the tombstones
+        fi
       else
-        echo "[backup] nothing new to purge: $rel"
+        prc=1
+        while IFS= read -r rel; do
+          [ -n "$rel" ] || continue
+          bw_health capture_backup warn "purge push failed ($(id12 "$rel")) — re-run to retry$PUSH_WHY"
+        done <<EOF
+$own
+EOF
+        echo "[backup] purge committed in mirror; push failed for $BRANCH ($nown blob(s)) — re-run to retry" >&2
       fi
-      git -C "$MIRROR" worktree remove -f "$wt/w" 2>/dev/null || true
+    fi
+
+    # ---- other machines' branches: our worktree never checks them out, so each is purged in a
+    # throwaway detached worktree — the main worktree must stay on OUR branch, or the next push's
+    # `git add -A` would commit one machine's tree to another's. One worktree and one push per branch.
+    wid() { git -C "$PURGE_WT/w" -c user.name=bailiwick -c user.email=backup@local -c commit.gpgsign=false "$@"; }
+    while IFS= read -r tbr; do
+      [ -n "$tbr" ] || continue
+      grels=""
+      while IFS= read -r line; do
+        if [ -n "$line" ] && [ "${line%%"$TAB"*}" = "$tbr" ]; then grels="$grels${line#*"$TAB"}$NL"; fi
+      done <<EOF
+$foreign
+EOF
+      PURGE_WT="$(mktemp -d "${TMPDIR:-/tmp}/bw-purge-wt.XXXXXX")"
+      if ! git -C "$MIRROR" worktree add -q --detach "$PURGE_WT/w" "origin/$tbr" 2>/dev/null; then
+        # A half-made add can leave a registration behind: prune it with the directory.
+        rm -rf "$PURGE_WT"; PURGE_WT=""; prc=1
+        git -C "$MIRROR" worktree prune 2>/dev/null || true
+        while IFS= read -r rel; do
+          [ -n "$rel" ] || continue
+          bw_health capture_backup warn "purge: cannot stage worktree for $tbr ($(id12 "$rel")) — re-run to retry"
+        done <<EOF
+$grels
+EOF
+        echo "[backup] cannot stage a worktree for $tbr — purge not applied for $(nlines "$grels") blob(s); re-run to retry" >&2
+        continue
+      fi
+      committed=""
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        ph="$(printf '%s' "$rel" | sha256sum | awk '{print $1}')"; h12="$(id12 "$rel")"
+        GIT_LITERAL_PATHSPECS=1 wid rm -q --ignore-unmatch -- "$rel" "$rel.sha256" 2>/dev/null || true
+        grep -qx "$ph" "$PURGE_WT/w/.purged" 2>/dev/null || { printf '%s\n' "$ph" >> "$PURGE_WT/w/.purged"; wid add -- .purged; }
+        if wid commit -q -m "purge: $h12 (curated)" 2>/dev/null; then
+          committed="$committed$rel$NL"
+        else
+          echo "[backup] nothing new to purge: $rel"
+        fi
+      done <<EOF
+$grels
+EOF
+      # No local branch to drain from later (the worktree is gone after this run) — a failed push
+      # here is retried by simply re-running the same purge command.
+      if [ -n "$committed" ]; then
+        if perr="$(wid push -q origin "HEAD:refs/heads/$tbr" 2>&1 >/dev/null)"; then
+          while IFS= read -r rel; do
+            if [ -n "$rel" ]; then echo "[backup] purged $rel (branch $tbr)"; fi
+          done <<EOF
+$committed
+EOF
+        else
+          prc=1; why="$(reason_suffix "$perr")"
+          while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            bw_health capture_backup warn "purge push failed ($(id12 "$rel") on $tbr) — re-run to retry$why"
+          done <<EOF
+$committed
+EOF
+          echo "[backup] purge push failed for $tbr ($(nlines "$committed") blob(s)) — re-run to retry" >&2
+        fi
+      fi
+      git -C "$MIRROR" worktree remove -f "$PURGE_WT/w" 2>/dev/null || true
       git -C "$MIRROR" worktree prune 2>/dev/null || true
-      rm -rf "$wt"
-      exit 0
-    fi
-    # Pending purge-session retractions ride along (own branch only — that is where they live).
-    drain_pending
-    git_id rm -q --ignore-unmatch "$rel" "$rel.sha256" 2>/dev/null || true
-    # Tombstone in the branch-root manifest so push never re-encrypts this blob (see push loop).
-    # Entries are sha256 of the blob relpath, NOT the path itself: a path-named marker would keep
-    # the client-identifying repo-key in the current tree — exactly what purge_verify.sh residual
-    # --backup-path greps for — while a hashed line matches no prefix and names no client.
-    grep -qx "$ph" "$MIRROR/.purged" 2>/dev/null || { printf '%s\n' "$ph" >> "$MIRROR/.purged"; git_id add .purged; }
-    if ! git -C "$MIRROR" diff --cached --quiet 2>/dev/null; then stage_marker; fi
-    git_id commit -q -m "purge: $h12 (curated)" 2>/dev/null || echo "[backup] nothing new to purge: $rel"
-    # A manual purge of a blob the ledger still lists settles that entry too.
-    if grep -qxF -- "$ph" <<<"$(pending_hashes)"; then DRAINED="$(printf '%s\n%s' "$DRAINED" "$ph" | grep . | sort -u || true)"; fi
-    # Always drain: a prior purge's push may have failed silently, leaving the mirror ahead —
-    # "commit succeeded" and "push attempted" must stay decoupled or stranded commits never flush.
-    git_id fetch -q origin "$BRANCH" 2>/dev/null || true
-    if [ -n "$(git_id rev-list "origin/$BRANCH..$BRANCH" -n1 2>/dev/null)" ]; then
-      bw_health capture_backup info "purge: draining unpushed mirror commit(s) ($h12)"
-      if git_id push -q origin "$BRANCH" 2>/dev/null; then
-        echo "[backup] purged $rel"; pending_done
-      else
-        bw_health capture_backup warn "purge push failed ($h12)"; echo "[backup] purge committed in mirror; push failed" >&2
-      fi
-    elif git -C "$MIRROR" rev-parse -q --verify "refs/remotes/origin/$BRANCH" >/dev/null 2>&1; then
-      pending_done   # not ahead of a KNOWN origin branch: origin already holds the tombstones
-    fi
+      rm -rf "$PURGE_WT"; PURGE_WT=""
+    done < <(printf '%s' "$foreign" | cut -f1 | awk '!seen[$0]++')
+    exit "$prc"
     ;;
   retract)
     # Purge-session retraction: drain the ledger (run detached by capture_session.py, no argument —
@@ -1073,7 +1248,7 @@ case "$MODE" in
     drain_pending
     rrc=0; push_branch || rrc=$?
     if [ "$rrc" = 1 ]; then
-      bw_health capture_backup warn "retract: push failed — $(pending_count) retraction(s) pending (next push retries)"
+      bw_health capture_backup warn "retract: push failed — $(pending_count) retraction(s) pending (next push retries)$PUSH_WHY"
       exit 0
     fi
     pending_done
@@ -1169,5 +1344,5 @@ case "$MODE" in
       echo "[compact] retain ${retain_days}d: rewrote $CP_REWRITTEN, skipped $CP_SKIPPED, no-op $CP_NOOP, messages redacted $CP_REDACTED, old undo refs dropped $CP_UNDO_DROPPED"
     fi
     ;;
-  *) echo "usage: capture_backup.sh [push | pull [dest] | purge <relpath> | retract | compact [--retain-days N] [--dry-run] | refresh]" >&2; exit 2;;
+  *) echo "usage: capture_backup.sh [push | pull [dest] | purge <relpath> [<relpath> ...] | retract | compact [--retain-days N] [--dry-run] | refresh]" >&2; exit 2;;
 esac
